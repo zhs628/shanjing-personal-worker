@@ -162,12 +162,14 @@ async function tiny(req,env){
  if(verify.status!==204)return error(401);
  const meta=req.headers.get('x-tiny-request');
  if(!meta||meta.length>16384)return error(400);
- let target,method,out=new Headers();
+ let target,method,jar=false,out=new Headers();
  try{
   const m=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(meta),c=>c.charCodeAt(0))));
   target=publicTarget(m.url,new URL(req.url).hostname);
   method=m.method;
   if(!['GET','HEAD','POST','PUT','PATCH','DELETE','OPTIONS'].includes(method))return error(405);
+  jar=m.guestJar===true&&target.protocol==='https:';
+  if(jar&&m.guestCookie)out.set('Cookie',m.guestCookie);
   const input=new Headers(m.headers);
   for(const k of allowedHeaders)if(input.has(k))out.set(k,input.get(k));
  }catch{return error(400)}
@@ -177,7 +179,8 @@ async function tiny(req,env){
   const headers={};
   for(const k of resultHeaders)if(r.headers.has(k))headers[k]=r.headers.get(k);
   if(r.headers.has('content-encoding'))delete headers['content-length'];
-  const info=encodeMeta({status:r.status,statusText:r.statusText,headers});
+  const cookies=jar&&r.headers.has('set-cookie')?(r.headers.getSetCookie?.()??r.headers.getAll?.('Set-Cookie')??[r.headers.get('Set-Cookie')]):[];
+  const info=encodeMeta({status:r.status,statusText:r.statusText,headers,cookies});
   if(info.length>32768){await r.body?.cancel();return error(502)}
   h['X-Tiny-Response']=info;
   return new Response(r.body,{status:200,headers:h});
