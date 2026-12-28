@@ -1,0 +1,10 @@
+{
+  "name": "shanjing-personal",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-28",
+  "workers_dev": true,
+  "preview_urls": false,
+  "keep_vars": true,
+  "durable_objects": {"bindings": [{"name":"PERSONAL_SYNC","class_name":"PersonalSync"}]},
+  "migrations": [{"tag":"v1","new_sqlite_classes":["PersonalSync"]}]
+}
