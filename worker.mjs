@@ -1,4 +1,4 @@
-// Dedicated, single-owner 山径 service. No generic outbound proxy.
+// Dedicated, single-owner 山径 service. Isolated Tiny Browser transport.
 const APP_ORIGIN='https://shan-jing-trails-6f27.zhanghaosheng628.chatgpt.site';
 const MAX=32*1024*1024, CHUNK=1024*1024, PREFIX='/sync/v1/';
 const encoder=new TextEncoder();
@@ -119,8 +119,61 @@ async function routeDevice(request,env,url){
  // Separate object per approved device of this Worker owner.
  return env.PERSONAL_RELAY.get(env.PERSONAL_RELAY.idFromName(hash)).fetch(request);
 }
+const LAB_ORIGIN='https://shanjing-browser-lab.zhanghaosheng628.chatgpt.site';
+const route='/tiny/v1/fetch';
+const allowedHeaders=['accept','accept-language','content-type','range','if-range','if-match','if-none-match','if-modified-since','if-unmodified-since','cache-control'];
+const resultHeaders=['content-type','content-length','content-range','accept-ranges','etag','last-modified','cache-control','expires','location','content-disposition','vary','date','access-control-allow-origin','access-control-allow-methods','access-control-allow-headers','access-control-expose-headers','access-control-allow-credentials','content-security-policy','x-frame-options','referrer-policy','cross-origin-resource-policy','cross-origin-opener-policy','cross-origin-embedder-policy'];
+function publicTarget(raw,self){
+ const u=new URL(raw);
+ // Use Workers public fetch with a DNS name only. Never follow a redirect here.
+ if(!['https:','http:'].includes(u.protocol)||u.username||u.password||u.port||
+    !/^[a-z0-9.-]+\.[a-z][a-z0-9-]*$/i.test(u.hostname)||
+    /\.(localhost|local|internal|lan|home|arpa|onion)$/.test(u.hostname)||
+    u.hostname===self||u.hostname==='shanjing-personal.zhanghaosheng628.workers.dev')throw Error('target');
+ u.hash='';return u;
+}
+function encodeMeta(data){
+ return btoa(String.fromCharCode(...encoder.encode(JSON.stringify(data))));
+}
+async function tiny(req,env){
+ const origin=req.headers.get('origin');
+ if(origin && origin!==APP_ORIGIN && origin!==LAB_ORIGIN)return new Response(null,{status:403});
+ const h={'Cache-Control':'no-store','Vary':'Origin','X-Content-Type-Options':'nosniff',
+  'Content-Security-Policy':"default-src 'none'; sandbox",'Content-Type':'application/octet-stream',
+  'Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type, X-Tiny-Request',
+  'Access-Control-Expose-Headers':'X-Tiny-Response'};
+ if(origin)h['Access-Control-Allow-Origin']=origin;
+ const error=status=>new Response(null,{status,headers:h});
+ if(req.method==='OPTIONS')return error(204);
+ if(req.method!=='POST')return error(405);
+ if(!isHex(env.TINY_TOKEN))return error(503);
+ if(!same(req.headers.get('authorization'),'Bearer '+env.TINY_TOKEN))return error(401);
+ const meta=req.headers.get('x-tiny-request');
+ if(!meta||meta.length>16384)return error(400);
+ let target,method,out=new Headers();
+ try{
+  const m=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(meta),c=>c.charCodeAt(0))));
+  target=publicTarget(m.url,new URL(req.url).hostname);
+  method=m.method;
+  if(!['GET','HEAD','POST','PUT','PATCH','DELETE','OPTIONS'].includes(method))return error(405);
+  const input=new Headers(m.headers);
+  for(const k of allowedHeaders)if(input.has(k))out.set(k,input.get(k));
+ }catch{return error(400)}
+ try{
+  const body=['GET','HEAD'].includes(method)?null:req.body;
+  const r=await fetch(target.href,{method,body,headers:out,redirect:'manual',signal:AbortSignal.any && req.signal ? AbortSignal.any([req.signal,AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000)});
+  const headers={};
+  for(const k of resultHeaders)if(r.headers.has(k))headers[k]=r.headers.get(k);
+  if(r.headers.has('content-encoding'))delete headers['content-length'];
+  const info=encodeMeta({status:r.status,statusText:r.statusText,headers});
+  if(info.length>32768){await r.body?.cancel();return error(502)}
+  h['X-Tiny-Response']=info;
+  return new Response(r.body,{status:200,headers:h});
+ }catch{return error(502)}
+}
 export async function handle(request,env){
  const url=new URL(request.url);
+ if(url.pathname===route)return tiny(request,env);
  if(request.method==='OPTIONS')return empty(204);
  if(url.pathname==='/browser'||url.pathname.startsWith('/mcp/'))return routeDevice(request,env,url);
  if(url.pathname==='/'||url.pathname==='/workspace/v1/health'){
