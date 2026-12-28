@@ -19,11 +19,12 @@ async function body(request){
   const bytes=new Uint8Array(size);let n=0;for(const b of chunks){bytes.set(b,n);n+=b.byteLength}return bytes;
 }
 export class PersonalSync {
-  constructor(ctx){this.ctx=ctx;this.sql=ctx.storage.sql;this.sql.exec('CREATE TABLE IF NOT EXISTS snapshot_meta (id INTEGER PRIMARY KEY CHECK(id=1), rev INTEGER NOT NULL, size INTEGER NOT NULL)');this.sql.exec('CREATE TABLE IF NOT EXISTS snapshot_parts (idx INTEGER PRIMARY KEY, data BLOB NOT NULL)')}
+  constructor(ctx){this.ctx=ctx;this.sql=ctx.storage.sql;this.sql.exec('CREATE TABLE IF NOT EXISTS snapshot_meta (id INTEGER PRIMARY KEY CHECK(id=1), rev INTEGER NOT NULL, size INTEGER NOT NULL)');this.sql.exec('CREATE TABLE IF NOT EXISTS snapshot_parts (idx INTEGER PRIMARY KEY, data BLOB NOT NULL)');this.sql.exec('CREATE TABLE IF NOT EXISTS owner_identity (id INTEGER PRIMARY KEY CHECK(id=1), space TEXT NOT NULL)')}
   async fetch(request){
     const url=new URL(request.url);const tail=url.pathname.slice(PREFIX.length);
     if(tail==='health'&&request.method==='GET')return json({service:'shanjing-sync',protocol:1,storage:'durable',scope:'single-user',maxBytes:MAX});
     if(request.method==='GET'){
+      const identity=this.sql.exec('SELECT space FROM owner_identity WHERE id=1').toArray()[0];if(identity&&!same(identity.space,tail))return fail(403,'worker belongs to another owner');
       const m=this.sql.exec('SELECT rev,size FROM snapshot_meta WHERE id=1').toArray()[0];if(!m)return empty(204,0);
       if(request.headers.get('If-None-Match')===String(m.rev))return empty(304,m.rev);
       const parts=this.sql.exec('SELECT data FROM snapshot_parts ORDER BY idx').toArray();
@@ -36,8 +37,10 @@ export class PersonalSync {
     if(!/^\d+$/.test(raw)||!Number.isSafeInteger(expected)||expected>=Number.MAX_SAFE_INTEGER)return fail(428,'revision required');
     let data;try{data=await body(request)}catch{return fail(413,'invalid snapshot size')}
     return this.ctx.storage.transactionSync(()=>{
+      const identity=this.sql.exec('SELECT space FROM owner_identity WHERE id=1').toArray()[0];if(identity&&!same(identity.space,tail))return fail(403,'worker belongs to another owner');
       const current=this.sql.exec('SELECT rev FROM snapshot_meta WHERE id=1').toArray()[0]?.rev||0;
       if(current!==expected)return fail(409,'revision changed',current);
+      if(!identity)this.sql.exec('INSERT INTO owner_identity(id,space) VALUES(1,?)',tail);
       this.sql.exec('DELETE FROM snapshot_parts');
       for(let i=0;i<data.byteLength;i+=CHUNK){const part=data.slice(i,i+CHUNK);this.sql.exec('INSERT INTO snapshot_parts(idx,data) VALUES(?,?)',i/CHUNK,part.buffer)}
       const rev=current+1;
@@ -52,7 +55,7 @@ const pages={
 };
 const escape=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function page(id){
- const p=pages[id];if(!p)return fail(404,'unknown workspace page');
+ const p=Object.hasOwn(pages,id)?pages[id]:null;if(!p)return fail(404,'unknown workspace page');
  const content=p.items.map(([a,b])=>'<article><h3>'+escape(a)+'</h3><p>'+escape(b)+'</p></article>').join('');
  const html='<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>'+escape(p.title)+'</title><style>body{font:16px system-ui;margin:0;padding:18px;background:Canvas;color:CanvasText}h2{font-size:22px;margin:.3em 0}p{line-height:1.6}nav{display:flex;gap:12px;margin:16px 0}a{color:LinkText}article{border-block-start:1px solid color-mix(in srgb,CanvasText 16%,transparent);padding:12px 0}h3{font-size:16px;margin:0}article p{margin:5px 0}input{font:inherit;padding:12px;width:100%;box-sizing:border-box;border-radius:10px;border:1px solid GrayText;background:Canvas;color:CanvasText}</style></head><body><h2>'+escape(p.title)+'</h2><p>'+escape(p.text)+'</p><nav><a href="/workspace/v1/page/welcome">首页</a><a href="/workspace/v1/page/connection">连接详情</a></nav><input id="q" aria-label="搜索当前页面" placeholder="搜索当前页面">'+content+'<script src="/workspace/v1/page.js"></script></body></html>';
  return new Response(html,{headers:headers(undefined,{'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; frame-ancestors "+APP_ORIGIN+"; form-action 'none'; base-uri 'none'",'Referrer-Policy':'no-referrer'})});
