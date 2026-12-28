@@ -5,6 +5,30 @@
   "workers_dev": true,
   "preview_urls": false,
   "keep_vars": true,
-  "durable_objects": {"bindings": [{"name":"PERSONAL_SYNC","class_name":"PersonalSync"}]},
-  "migrations": [{"tag":"v1","new_sqlite_classes":["PersonalSync"]}]
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PERSONAL_SYNC",
+        "class_name": "PersonalSync"
+      },
+      {
+        "name": "PERSONAL_RELAY",
+        "class_name": "PersonalRelay"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "PersonalSync"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "PersonalRelay"
+      ]
+    }
+  ]
 }

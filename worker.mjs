@@ -61,12 +61,71 @@ function page(id){
  return new Response(html,{headers:headers(undefined,{'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; frame-ancestors "+APP_ORIGIN+"; form-action 'none'; base-uri 'none'",'Referrer-Policy':'no-referrer'})});
 }
 const pageJS=`(()=>{const input=document.getElementById('q');const publish=()=>{const visible=[...document.querySelectorAll('article')].filter(x=>!x.hidden).map(x=>x.innerText);parent.postMessage({type:'shanjing-workspace-page',page:location.pathname,title:document.title,text:document.querySelector('h2').innerText+'\\n'+document.querySelector('body>p').innerText+'\\n'+visible.join('\\n'),filter:input.value},${JSON.stringify(APP_ORIGIN)})};input.addEventListener('input',()=>{for(const a of document.querySelectorAll('article'))a.hidden=!a.innerText.includes(input.value);publish()});publish()})()`;
+// Device-only JSON-RPC relay; not a proxy. Registered client IDs are owner-assigned,
+// and the device's separate random code is pinned on its first connection.
+const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const sha=async value=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(value))),x=>x.toString(16).padStart(2,'0')).join('');
+export const deviceHash=id=>sha('shanjing-device-v1:'+id);
+const rpcError=(id,code,message,status=200)=>json({jsonrpc:'2.0',id:id??null,error:{code,message}},status);
+const MAX_RPC=900000,MAX_REPLY=4*1024*1024;
+export class PersonalRelay {
+ constructor(ctx){this.ctx=ctx;this.sql=ctx.storage.sql;this.pending=new Map();this.sql.exec('CREATE TABLE IF NOT EXISTS device_identity (id INTEGER PRIMARY KEY CHECK(id=1), code_hash TEXT NOT NULL)')}
+ async fetch(request){
+  const url=new URL(request.url);
+  if(url.pathname==='/browser'){
+   const id=url.searchParams.get('id')||'',code=url.searchParams.get('code')||'';
+   if(request.headers.get('Upgrade')?.toLowerCase()!=='websocket'||request.headers.get('Origin')!==APP_ORIGIN||!UUID.test(id)||!/^[A-Z0-9]{8}$/.test(code))return fail(403,'invalid device connection');
+   const digest=await sha('shanjing-device-code-v1:'+id+':'+code);
+   const allowed=this.ctx.storage.transactionSync(()=>{const r=this.sql.exec('SELECT code_hash FROM device_identity WHERE id=1').toArray()[0];if(r)return same(r.code_hash,digest);this.sql.exec('INSERT INTO device_identity(id,code_hash) VALUES(1,?)',digest);return true});
+   if(!allowed)return fail(403,'device code did not match');
+   const pair=new WebSocketPair(),client=pair[0],server=pair[1];
+   for(const ws of this.ctx.getWebSockets()){try{ws.close(1000,'Device reconnected')}catch{}this.reject(ws)}
+   this.ctx.acceptWebSocket(server);
+   return new Response(null,{status:101,webSocket:client});
+  }
+  if(request.method!=='POST')return fail(405,'use JSON-RPC POST');
+  let m;try{
+   const declared=request.headers.get('Content-Length');if(declared!==null&&Number(declared)>MAX_RPC)return fail(413,'RPC too large');
+   if(!request.body)return rpcError(null,-32700,'Parse error',400);const reader=request.body.getReader(),chunks=[];let size=0;try{while(true){const {value,done}=await reader.read();if(done)break;size+=value.byteLength;if(size>MAX_RPC){await reader.cancel();return fail(413,'RPC too large')}chunks.push(value)}}finally{reader.releaseLock()}const bytes=new Uint8Array(size);let offset=0;for(const c of chunks){bytes.set(c,offset);offset+=c.length}m=JSON.parse(new TextDecoder().decode(bytes));
+  }catch{return rpcError(null,-32700,'Parse error',400)}
+  if(!m||Array.isArray(m)||m.jsonrpc!=='2.0'||typeof m.method!=='string'||(m.id!==undefined&&m.id!==null&&typeof m.id!=='string'&&typeof m.id!=='number'))return rpcError(null,-32600,'Invalid request',400);
+  if(m.id===undefined&&m.method.startsWith('notifications/'))return empty(202);
+  if(!['initialize','ping','tools/list','tools/call'].includes(m.method))return rpcError(m.id,-32601,'Unknown method');
+  if(m.id===undefined)return rpcError(null,-32600,'Request id required',400);
+  const ws=this.ctx.getWebSockets().find(x=>x.readyState===1);
+  if(!ws)return rpcError(m.id,-32001,'山径设备未连接，请在 App 中开启 AI 连接',503);
+  if(this.pending.size>=3)return rpcError(m.id,-32002,'设备正在处理请求，请稍后重试',429);
+  const requestId=crypto.randomUUID();
+  return new Promise(resolve=>{
+   const timer=setTimeout(()=>{this.pending.delete(requestId);resolve(rpcError(m.id,-32003,'设备响应超时',504))},45000);
+   this.pending.set(requestId,{ws,timer,resolve,id:m.id});
+   try{ws.send(JSON.stringify({request:requestId,message:m}))}catch{clearTimeout(timer);this.pending.delete(requestId);resolve(rpcError(m.id,-32001,'设备已断开',503))}
+  });
+ }
+ reject(ws){for(const [id,p] of this.pending){if(p.ws===ws){clearTimeout(p.timer);this.pending.delete(id);p.resolve(rpcError(p.id,-32001,'设备已断开',503))}}}
+ webSocketMessage(ws,message){
+  if(typeof message!=='string'||message.length>MAX_REPLY)return;let v;try{v=JSON.parse(message)}catch{return}
+  const p=this.pending.get(v?.request);if(!p||p.ws!==ws||!v.reply||v.reply.jsonrpc!=='2.0'||v.reply.id!==p.id)return;
+  clearTimeout(p.timer);this.pending.delete(v.request);p.resolve(json(v.reply));
+ }
+ webSocketClose(ws){this.reject(ws)}
+ webSocketError(ws){this.reject(ws);try{ws.close(1011,'Device error')}catch{}}
+}
+async function routeDevice(request,env,url){
+ const id=url.pathname==='/browser'?url.searchParams.get('id')||'':url.pathname.slice('/mcp/'.length);
+ const allowed=String(env.OWNER_DEVICE_HASHES||'').split(',').map(s=>s.trim());
+ if(!env.PERSONAL_RELAY||!allowed.length||allowed.length>8||!allowed.every(isHex)||!UUID.test(id))return fail(404,'device not registered');
+ const hash=await deviceHash(id);if(!allowed.some(x=>same(x,hash)))return fail(404,'device not registered');
+ // Separate object per approved device of this Worker owner.
+ return env.PERSONAL_RELAY.get(env.PERSONAL_RELAY.idFromName(hash)).fetch(request);
+}
 export async function handle(request,env){
  const url=new URL(request.url);
  if(request.method==='OPTIONS')return empty(204);
+ if(url.pathname==='/browser'||url.pathname.startsWith('/mcp/'))return routeDevice(request,env,url);
  if(url.pathname==='/'||url.pathname==='/workspace/v1/health'){
    if(request.method!=='GET')return fail(405,'method not allowed');
-   return json({service:'shanjing-personal',version:1,scope:'single-user',workspace:'controlled-first-party',syncConfigured:isHex(env.OWNER_SPACE)&&Boolean(env.PERSONAL_SYNC),pages:['welcome','connection']});
+   return json({service:'shanjing-personal',version:1,scope:'single-user',workspace:'controlled-first-party',syncConfigured:isHex(env.OWNER_SPACE)&&Boolean(env.PERSONAL_SYNC),aiConfigured:Boolean(env.PERSONAL_RELAY&&String(env.OWNER_DEVICE_HASHES||'').split(',').every(isHex)),pages:['welcome','connection']});
  }
  if(url.pathname==='/workspace/v1/page.js'&&request.method==='GET')return new Response(pageJS,{headers:headers(undefined,{'Content-Type':'text/javascript; charset=utf-8'})});
  if(url.pathname.startsWith('/workspace/v1/page/')&&request.method==='GET')return page(url.pathname.slice('/workspace/v1/page/'.length));
