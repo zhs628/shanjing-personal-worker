@@ -72,6 +72,12 @@ export class PersonalRelay {
  constructor(ctx){this.ctx=ctx;this.sql=ctx.storage.sql;this.pending=new Map();this.sql.exec('CREATE TABLE IF NOT EXISTS device_identity (id INTEGER PRIMARY KEY CHECK(id=1), code_hash TEXT NOT NULL)')}
  async fetch(request){
   const url=new URL(request.url);
+  // Internal check only. Never enroll a device or change an MCP connection here.
+  if(url.pathname==='/verify-tiny'){
+   const row=this.sql.exec('SELECT code_hash FROM device_identity WHERE id=1').toArray()[0];
+   const proof=request.headers.get('X-Tiny-Proof');
+   return new Response(null,{status:row && isHex(proof) && same(proof,await sha('tiny-v1:'+row.code_hash))?204:401});
+  }
   if(url.pathname==='/browser'){
    const id=url.searchParams.get('id')||'',code=url.searchParams.get('code')||'';
    if(request.headers.get('Upgrade')?.toLowerCase()!=='websocket'||request.headers.get('Origin')!==APP_ORIGIN||!UUID.test(id)||!/^[A-Z0-9]{8}$/.test(code))return fail(403,'invalid device connection');
@@ -137,17 +143,23 @@ function encodeMeta(data){
 }
 async function tiny(req,env){
  const origin=req.headers.get('origin');
- if(origin && origin!==APP_ORIGIN && origin!==LAB_ORIGIN)return new Response(null,{status:403});
+ if(origin!==APP_ORIGIN && origin!==LAB_ORIGIN)return new Response(null,{status:403});
  const h={'Cache-Control':'no-store','Vary':'Origin','X-Content-Type-Options':'nosniff',
   'Content-Security-Policy':"default-src 'none'; sandbox",'Content-Type':'application/octet-stream',
   'Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type, X-Tiny-Request',
   'Access-Control-Expose-Headers':'X-Tiny-Response'};
- if(origin)h['Access-Control-Allow-Origin']=origin;
+ h['Access-Control-Allow-Origin']=origin;
  const error=status=>new Response(null,{status,headers:h});
  if(req.method==='OPTIONS')return error(204);
  if(req.method!=='POST')return error(405);
- if(!isHex(env.TINY_TOKEN))return error(503);
- if(!same(req.headers.get('authorization'),'Bearer '+env.TINY_TOKEN))return error(401);
+ const credentials=/^Bearer ([a-f0-9-]{36})[.]([a-f0-9]{64})$/.exec(req.headers.get('authorization')||'');
+ if(!credentials||!UUID.test(credentials[1])||!env.PERSONAL_RELAY)return error(401);
+ const hash=await deviceHash(credentials[1]);
+ const devices=String(env.OWNER_DEVICE_HASHES||'').split(',').map(s=>s.trim());
+ if(devices.length>8||!devices.every(isHex)||!devices.some(x=>same(x,hash)))return error(401);
+ const device=env.PERSONAL_RELAY.get(env.PERSONAL_RELAY.idFromName(hash));
+ const verify=await device.fetch(new Request('https://device.internal/verify-tiny',{headers:{'X-Tiny-Proof':credentials[2]}}));
+ if(verify.status!==204)return error(401);
  const meta=req.headers.get('x-tiny-request');
  if(!meta||meta.length>16384)return error(400);
  let target,method,out=new Headers();
