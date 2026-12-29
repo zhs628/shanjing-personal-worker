@@ -127,7 +127,9 @@ async function routeDevice(request,env,url){
 }
 const LAB_ORIGIN='https://shanjing-browser-lab.zhanghaosheng628.chatgpt.site';
 const route='/tiny/v1/fetch';
-const allowedHeaders=['accept','accept-language','content-type','range','if-range','if-match','if-none-match','if-modified-since','if-unmodified-since','cache-control'];
+// Guest headers pass through unchanged, since sites check Origin, Referer and their
+// own X-* headers. Credentials, hop-by-hop and network-identity headers do not.
+const blockedHeader=k=>['authorization','cookie','x-api-key','host','content-length','accept-encoding','connection','keep-alive','te','trailer','transfer-encoding','upgrade','expect','via','forwarded','x-real-ip','true-client-ip','x-tiny-request'].includes(k)||/^(cf-|proxy-|x-forwarded-)/.test(k);
 const resultHeaders=['content-type','content-length','content-range','accept-ranges','etag','last-modified','cache-control','expires','location','content-disposition','vary','date','access-control-allow-origin','access-control-allow-methods','access-control-allow-headers','access-control-expose-headers','access-control-allow-credentials','content-security-policy','x-frame-options','referrer-policy','cross-origin-resource-policy','cross-origin-opener-policy','cross-origin-embedder-policy'];
 function publicTarget(raw,self){
  const u=new URL(raw);
@@ -171,7 +173,7 @@ async function tiny(req,env){
   jar=m.guestJar===true&&target.protocol==='https:';
   if(jar&&m.guestCookie)out.set('Cookie',m.guestCookie);
   const input=new Headers(m.headers);
-  for(const k of allowedHeaders)if(input.has(k))out.set(k,input.get(k));
+  for(const [k,v] of input)if(!blockedHeader(k))out.set(k,v);
  }catch{return error(400)}
  try{
   const body=['GET','HEAD'].includes(method)?null:req.body;
