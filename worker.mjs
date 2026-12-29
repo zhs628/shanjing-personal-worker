@@ -85,7 +85,10 @@ export class PersonalRelay {
    const allowed=this.ctx.storage.transactionSync(()=>{const r=this.sql.exec('SELECT code_hash FROM device_identity WHERE id=1').toArray()[0];if(r)return same(r.code_hash,digest);this.sql.exec('INSERT INTO device_identity(id,code_hash) VALUES(1,?)',digest);return true});
    if(!allowed)return fail(403,'device code did not match');
    const pair=new WebSocketPair(),client=pair[0],server=pair[1];
-   for(const ws of this.ctx.getWebSockets()){try{ws.close(1000,'Device reconnected')}catch{}this.reject(ws)}
+   // Multiple tabs may share an owner device identity. Keep their connections
+   // alive; closing the previous tab makes both clients reconnect forever.
+   if(this.ctx.getWebSockets().filter(ws=>ws.readyState===1).length>=16)return fail(429,'too many device connections');
+   server.serializeAttachment({connectedAt:Date.now()});
    this.ctx.acceptWebSocket(server);
    return new Response(null,{status:101,webSocket:client});
   }
@@ -98,7 +101,9 @@ export class PersonalRelay {
   if(m.id===undefined&&m.method.startsWith('notifications/'))return empty(202);
   if(!['initialize','ping','tools/list','tools/call'].includes(m.method))return rpcError(m.id,-32601,'Unknown method');
   if(m.id===undefined)return rpcError(null,-32600,'Request id required',400);
-  const ws=this.ctx.getWebSockets().find(x=>x.readyState===1);
+  // Execute a call on only one client: prefer the most recently connected tab.
+  // Existing sockets without an attachment remain compatible across upgrades.
+  const ws=this.ctx.getWebSockets().filter(x=>x.readyState===1).reduce((best,x)=>!best||(x.deserializeAttachment()?.connectedAt||0)>=(best.deserializeAttachment()?.connectedAt||0)?x:best,null);
   if(!ws)return rpcError(m.id,-32001,'山径设备未连接，请在 App 中开启 AI 连接',503);
   if(this.pending.size>=3)return rpcError(m.id,-32002,'设备正在处理请求，请稍后重试',429);
   const requestId=crypto.randomUUID();
@@ -210,3 +215,4 @@ export async function handle(request,env){
  return env.PERSONAL_SYNC.get(env.PERSONAL_SYNC.idFromName('owner')).fetch(request);
 }
 export default {async fetch(request,env){try{return await handle(request,env)}catch{return fail(503,'service temporarily unavailable')}}};
+

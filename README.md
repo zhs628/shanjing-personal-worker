@@ -13,3 +13,7 @@
 在独立工作区的宿主引擎中导入 tiny-fetch.mjs，把原先抛错的 fetch 回调换为 `fetch: createTinyFetch(cfg.client)`。cfg.client 是宿主已有的设备 id 和 code。不同站点不共享本地存储，独立工作区需另行接入。调用 tab.navigate(url) 发起导航，保留原离线测试入口。此目录不改变现有工作区页面和地址栏。
 
 POST /tiny/v1/fetch 要求受支持的 Origin 和设备派生的 Bearer 凭据。请求和响应分别用 X-Tiny-Request、X-Tiny-Response 传输 Base64 UTF-8 JSON 元数据，正文为二进制。外层状态代表中转结果，内层保留 HTTP 状态、选定响应头和原始重定向，由引擎决定下一跳。只允许主应用和独立实验室作为浏览器来源。上游使用 HTTP(S) 标准端口域名，客体请求头（User-Agent、Origin、Referer、Sec-* 及站点自定义头）原样转发，但不转发 Authorization、X-Api-Key、逐跳头和 X-Forwarded-*、CF-* 等网络身份头，也不转发宿主 Cookie。仅在 guestJar 开启时通过 HTTPS 传递客体 Cookie，由 WASM 内核按域和路径管理，关闭会话即清空。不支持 WebSocket 或直连 IP。域名检查不做 DNS 解析，依赖 Workers 公网出站环境，勿绑定内网服务。上传由客户端缓冲，下载流式返回，超时 30 秒。
+
+## AI 多客户端连接
+
+同一设备编号可同时保持最多 16 个连接，不会互相断开。每个 MCP 请求只发给最近连接的在线客户端；它断开后由其他在线客户端接手。不同设备编号仍使用各自的 MCP 地址。运行 `node --test tests/relay.test.mjs` 验证连接路由。
