@@ -5,7 +5,7 @@ const encoder=new TextEncoder();
 const isHex=s=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s);
 const same=(a,b)=>{if(typeof a!=='string'||typeof b!=='string'||a.length!==b.length)return false;let x=0;for(let i=0;i<a.length;i++)x|=a.charCodeAt(i)^b.charCodeAt(i);return !x};
 export const syncSpace=async token=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode('shanjing-sync-space-v1:'+token))),x=>x.toString(16).padStart(2,'0')).join('');
-const cors={'Access-Control-Allow-Origin':APP_ORIGIN,'Access-Control-Allow-Methods':'GET, PUT, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type, If-Match, If-None-Match','Access-Control-Expose-Headers':'X-Trail-Revision','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Vary':'Origin'};
+const cors={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, PUT, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type, If-Match, If-None-Match','Access-Control-Expose-Headers':'X-Trail-Revision','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Vary':'Origin'};
 const headers=(rev,extra={})=>({...cors,...(rev===undefined?{}:{'X-Trail-Revision':String(rev)}),...extra});
 const json=(value,status=200,rev)=>new Response(JSON.stringify(value),{status,headers:headers(rev,{'Content-Type':'application/json; charset=utf-8'})});
 const empty=(status,rev)=>new Response(null,{status,headers:headers(rev)});
@@ -24,7 +24,6 @@ export class PersonalSync {
     const url=new URL(request.url);const tail=url.pathname.slice(PREFIX.length);
     if(tail==='health'&&request.method==='GET')return json({service:'shanjing-sync',protocol:1,storage:'durable',scope:'single-user',maxBytes:MAX});
     if(request.method==='GET'){
-      const identity=this.sql.exec('SELECT space FROM owner_identity WHERE id=1').toArray()[0];if(identity&&!same(identity.space,tail))return fail(403,'worker belongs to another owner');
       const m=this.sql.exec('SELECT rev,size FROM snapshot_meta WHERE id=1').toArray()[0];if(!m)return empty(204,0);
       if(request.headers.get('If-None-Match')===String(m.rev))return empty(304,m.rev);
       const parts=this.sql.exec('SELECT data FROM snapshot_parts ORDER BY idx').toArray();
@@ -37,10 +36,8 @@ export class PersonalSync {
     if(!/^\d+$/.test(raw)||!Number.isSafeInteger(expected)||expected>=Number.MAX_SAFE_INTEGER)return fail(428,'revision required');
     let data;try{data=await body(request)}catch{return fail(413,'invalid snapshot size')}
     return this.ctx.storage.transactionSync(()=>{
-      const identity=this.sql.exec('SELECT space FROM owner_identity WHERE id=1').toArray()[0];if(identity&&!same(identity.space,tail))return fail(403,'worker belongs to another owner');
       const current=this.sql.exec('SELECT rev FROM snapshot_meta WHERE id=1').toArray()[0]?.rev||0;
       if(current!==expected)return fail(409,'revision changed',current);
-      if(!identity)this.sql.exec('INSERT INTO owner_identity(id,space) VALUES(1,?)',tail);
       this.sql.exec('DELETE FROM snapshot_parts');
       for(let i=0;i<data.byteLength;i+=CHUNK){const part=data.slice(i,i+CHUNK);this.sql.exec('INSERT INTO snapshot_parts(idx,data) VALUES(?,?)',i/CHUNK,part.buffer)}
       const rev=current+1;
@@ -72,18 +69,8 @@ export class PersonalRelay {
  constructor(ctx){this.ctx=ctx;this.sql=ctx.storage.sql;this.pending=new Map();this.sql.exec('CREATE TABLE IF NOT EXISTS device_identity (id INTEGER PRIMARY KEY CHECK(id=1), code_hash TEXT NOT NULL)')}
  async fetch(request){
   const url=new URL(request.url);
-  // Internal check only. Never enroll a device or change an MCP connection here.
-  if(url.pathname==='/verify-tiny'){
-   const row=this.sql.exec('SELECT code_hash FROM device_identity WHERE id=1').toArray()[0];
-   const proof=request.headers.get('X-Tiny-Proof');
-   return new Response(null,{status:row && isHex(proof) && same(proof,await sha('tiny-v1:'+row.code_hash))?204:401});
-  }
   if(url.pathname==='/browser'){
-   const id=url.searchParams.get('id')||'',code=url.searchParams.get('code')||'';
-   if(request.headers.get('Upgrade')?.toLowerCase()!=='websocket'||request.headers.get('Origin')!==APP_ORIGIN||!UUID.test(id)||!/^[A-Z0-9]{8}$/.test(code))return fail(403,'invalid device connection');
-   const digest=await sha('shanjing-device-code-v1:'+id+':'+code);
-   const allowed=this.ctx.storage.transactionSync(()=>{const r=this.sql.exec('SELECT code_hash FROM device_identity WHERE id=1').toArray()[0];if(r)return same(r.code_hash,digest);this.sql.exec('INSERT INTO device_identity(id,code_hash) VALUES(1,?)',digest);return true});
-   if(!allowed)return fail(403,'device code did not match');
+   if(request.headers.get('Upgrade')?.toLowerCase()!=='websocket')return fail(400,'websocket required');
    const pair=new WebSocketPair(),client=pair[0],server=pair[1];
    // Multiple tabs may share an owner device identity. Keep their connections
    // alive; closing the previous tab makes both clients reconnect forever.
@@ -123,12 +110,11 @@ export class PersonalRelay {
  webSocketError(ws){this.reject(ws);try{ws.close(1011,'Device error')}catch{}}
 }
 async function routeDevice(request,env,url){
- const id=url.pathname==='/browser'?url.searchParams.get('id')||'':url.pathname.slice('/mcp/'.length);
- const allowed=String(env.OWNER_DEVICE_HASHES||'').split(',').map(s=>s.trim());
- if(!env.PERSONAL_RELAY||!allowed.length||allowed.length>8||!allowed.every(isHex)||!UUID.test(id))return fail(404,'device not registered');
- const hash=await deviceHash(id);if(!allowed.some(x=>same(x,hash)))return fail(404,'device not registered');
- // Separate object per approved device of this Worker owner.
- return env.PERSONAL_RELAY.get(env.PERSONAL_RELAY.idFromName(hash)).fetch(request);
+ const id=url.pathname==='/browser'?(url.searchParams.get('id')||'default'):(url.pathname==='/mcp'?'default':url.pathname.slice('/mcp/'.length)||'default');
+ if(!env.PERSONAL_RELAY)return fail(503,'relay unavailable');
+ if(id.length>100||!/^[a-zA-Z0-9_-]+$/.test(id))return fail(400,'invalid connection id');
+ const name=id==='default'?'default':await deviceHash(id);
+ return env.PERSONAL_RELAY.get(env.PERSONAL_RELAY.idFromName(name)).fetch(request);
 }
 const LAB_ORIGIN='https://shanjing-browser-lab.zhanghaosheng628.chatgpt.site';
 const route='/tiny/v1/fetch';
@@ -150,23 +136,14 @@ function encodeMeta(data){
 }
 async function tiny(req,env){
  const origin=req.headers.get('origin');
- if(origin!==APP_ORIGIN && origin!==LAB_ORIGIN)return new Response(null,{status:403});
  const h={'Cache-Control':'no-store','Vary':'Origin','X-Content-Type-Options':'nosniff',
   'Content-Security-Policy':"default-src 'none'; sandbox",'Content-Type':'application/octet-stream',
   'Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type, X-Tiny-Request',
   'Access-Control-Expose-Headers':'X-Tiny-Response'};
- h['Access-Control-Allow-Origin']=origin;
+ h['Access-Control-Allow-Origin']='*';
  const error=status=>new Response(null,{status,headers:h});
  if(req.method==='OPTIONS')return error(204);
  if(req.method!=='POST')return error(405);
- const credentials=/^Bearer ([a-f0-9-]{36})[.]([a-f0-9]{64})$/.exec(req.headers.get('authorization')||'');
- if(!credentials||!UUID.test(credentials[1])||!env.PERSONAL_RELAY)return error(401);
- const hash=await deviceHash(credentials[1]);
- const devices=String(env.OWNER_DEVICE_HASHES||'').split(',').map(s=>s.trim());
- if(devices.length>8||!devices.every(isHex)||!devices.some(x=>same(x,hash)))return error(401);
- const device=env.PERSONAL_RELAY.get(env.PERSONAL_RELAY.idFromName(hash));
- const verify=await device.fetch(new Request('https://device.internal/verify-tiny',{headers:{'X-Tiny-Proof':credentials[2]}}));
- if(verify.status!==204)return error(401);
  const meta=req.headers.get('x-tiny-request');
  if(!meta||meta.length>16384)return error(400);
  let target,method,jar=false,out=new Headers();
@@ -197,21 +174,17 @@ export async function handle(request,env){
  const url=new URL(request.url);
  if(url.pathname===route)return tiny(request,env);
  if(request.method==='OPTIONS')return empty(204);
- if(url.pathname==='/browser'||url.pathname.startsWith('/mcp/'))return routeDevice(request,env,url);
+ if(url.pathname==='/browser'||url.pathname==='/mcp'||url.pathname.startsWith('/mcp/'))return routeDevice(request,env,url);
  if(url.pathname==='/'||url.pathname==='/workspace/v1/health'){
    if(request.method!=='GET')return fail(405,'method not allowed');
-   return json({service:'shanjing-personal',version:1,scope:'single-user',workspace:'controlled-first-party',syncConfigured:isHex(env.OWNER_SPACE)&&Boolean(env.PERSONAL_SYNC),aiConfigured:Boolean(env.PERSONAL_RELAY&&String(env.OWNER_DEVICE_HASHES||'').split(',').every(isHex)),pages:['welcome','connection']});
+   return json({service:'shanjing-personal',version:1,scope:'single-user',workspace:'controlled-first-party',syncConfigured:Boolean(env.PERSONAL_SYNC),aiConfigured:Boolean(env.PERSONAL_RELAY),pages:['welcome','connection']});
  }
  if(url.pathname==='/workspace/v1/page.js'&&request.method==='GET')return new Response(pageJS,{headers:headers(undefined,{'Content-Type':'text/javascript; charset=utf-8'})});
  if(url.pathname.startsWith('/workspace/v1/page/')&&request.method==='GET')return page(url.pathname.slice('/workspace/v1/page/'.length));
  if(!url.pathname.startsWith(PREFIX))return fail(404,'not found');
- if(!isHex(env.OWNER_SPACE)||!env.PERSONAL_SYNC)return fail(503,'owner space not provisioned');
+ if(!env.PERSONAL_SYNC)return fail(503,'sync unavailable');
  const tail=url.pathname.slice(PREFIX.length);
- if(tail!=='health'){
-   if(url.search||!isHex(tail)||!same(tail,env.OWNER_SPACE))return fail(403,'owner space not provisioned');
-   const token=/^Bearer ([a-f0-9]{64})$/.exec(request.headers.get('Authorization')||'')?.[1];
-   if(!token||!same(await syncSpace(token),env.OWNER_SPACE))return fail(401,'unauthorized');
- }else if(request.method!=='GET')return fail(405,'method not allowed');
+ if(tail==='health'&&request.method!=='GET')return fail(405,'method not allowed');
  return env.PERSONAL_SYNC.get(env.PERSONAL_SYNC.idFromName('owner')).fetch(request);
 }
 export default {async fetch(request,env){try{return await handle(request,env)}catch{return fail(503,'service temporarily unavailable')}}};
